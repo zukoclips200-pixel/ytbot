@@ -45,9 +45,18 @@ def save_cookies(text: str) -> int:
 
 
 _SKIP_COOKIES = False      # set when the saved cookies stop working (YouTube then shows no video formats)
+_GOOD_ARGS: list = []      # the yt-dlp setting that worked last time (reused for downloads)
+
+# Different ways of asking YouTube for the video. A server is often refused on one but not on another.
+_TRIES = [
+    [],
+    ["--extractor-args", "youtube:player_client=tv"],
+    ["--extractor-args", "youtube:player_client=mweb"],
+    ["--extractor-args", "youtube:player_client=web_safari"],
+]
 
 
-def cookie_args():
+def _base_cookie_args():
     """Uses cookies from /ytcookies, or from a YT_COOKIES variable on Railway, as a YouTube login."""
     if _SKIP_COOKIES:
         return []
@@ -56,6 +65,11 @@ def cookie_args():
         if not c or not save_cookies(c):
             return []
     return ["--cookies", str(COOKIE_FILE)]
+
+
+def cookie_args():
+    """Cookies (if any) plus the yt-dlp setting that worked last time."""
+    return _base_cookie_args() + _GOOD_ARGS
 
 
 def check_url(url: str):
@@ -96,33 +110,44 @@ def fmt_ts(t: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-async def _info_once(url, cookies):
-    args = cookie_args() if cookies else []
-    rc, out, err = await _run("yt-dlp", *args, "--dump-single-json", "--no-warnings", "--no-playlist",
+def _reason(err: str) -> str:
+    """The useful lines from yt-dlp's messages = the real reason YouTube refused."""
+    lines = [l.strip() for l in err.splitlines() if l.strip()]
+    useful = [l for l in lines if l.startswith(("ERROR", "WARNING"))]
+    return " | ".join(useful[-3:] or lines[-3:])[-300:]
+
+
+async def _info_once(url, cookies, extra):
+    args = _base_cookie_args() if cookies else []
+    rc, out, err = await _run("yt-dlp", *args, *extra, "--dump-single-json", "--no-playlist",
                               "--ignore-no-formats-error", "--", url)
-    if rc:
-        return None, err
+    if rc or not out.strip():
+        return None, _reason(err) or "yt-dlp failed"
     d = json.loads(out)
     ok = any(f.get("vcodec") not in (None, "none") or f.get("acodec") not in (None, "none")
              for f in d.get("formats") or [])
-    return (d if ok else None), (err or "YouTube gave no video formats") if not ok else ""
+    return (d if ok else None), ("" if ok else (_reason(err) or "YouTube gave no video formats"))
 
 
 async def info(url: str) -> dict:
-    """Video details. If YouTube shows no video with the saved cookies (they expired or got flagged),
-    it tries again without them and stops using them until the bot restarts."""
+    """Video details. Tries several ways of asking YouTube, with and without saved cookies, and
+    shows the real reason (in Discord and in the Railway logs) if all of them fail."""
     global _SKIP_COOKIES
-    d, err = await _info_once(url, True)
-    if d:
-        return d
-    if cookie_args():
-        d2, err2 = await _info_once(url, False)
-        if d2:
-            _SKIP_COOKIES = True
-            log.warning("saved YouTube cookies stopped working, continuing without them")
-            return d2
-        err = err2 or err
-    raise RuntimeError("Couldn't read that video: " + err.strip()[-200:])
+    has_cookies = bool(_base_cookie_args())
+    reasons = []
+    for cookies in ([True, False] if has_cookies else [False]):
+        for extra in _TRIES:
+            d, why = await _info_once(url, cookies, extra)
+            if d:
+                _GOOD_ARGS[:] = extra
+                if has_cookies and not cookies:
+                    _SKIP_COOKIES = True
+                    log.warning("saved YouTube cookies stopped working, continuing without them")
+                return d
+            log.warning("yt-dlp could not read the video (cookies=%s, setting=%s): %s",
+                        cookies, extra[-1] if extra else "default", why)
+            reasons.append(why)
+    raise RuntimeError("Couldn't read that video: " + reasons[0][-250:])
 
 
 async def shrink(src: Path, dst: Path, limit_mb: float):
@@ -153,7 +178,8 @@ async def cut(url: str, start: float, end: float, limit_mb: float = 9.0) -> Path
     files = list(CLIP_DIR.glob(f"raw_{cid}.*"))
     try:
         if rc or not files:
-            raise RuntimeError("Download failed: " + err.strip()[-200:])
+            log.warning("yt-dlp download failed: %s", _reason(err))
+            raise RuntimeError("Download failed: " + (_reason(err) or "unknown error")[-200:])
         await shrink(files[0], out, limit_mb)
     finally:
         for f in CLIP_DIR.glob(f"raw_{cid}.*"):
@@ -228,7 +254,7 @@ async def find_moments(url: str, count: int):
         files = list(CLIP_DIR.glob(f"aud_{cid}.*"))
         try:
             if rc or not files:
-                raise RuntimeError("Audio download failed: " + err.strip()[-200:])
+                raise RuntimeError("Audio download failed: " + (_reason(err) or "unknown error")[-200:])
             scored = surge_scores(await loudness_series(files[0]))
         finally:
             for f in CLIP_DIR.glob(f"aud_{cid}.*"):
