@@ -10,9 +10,16 @@ from dotenv import load_dotenv
 import captions, editor, smart, vod
 from db import DB
 
+try:
+    import luxury          # optional: the "Luxury lifestyle" choice in /autoclip
+except Exception:          # if that file is missing or broken, the bot still works normally
+    luxury = None
+
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
+if luxury is None:
+    log.warning("luxury.py could not be loaded, so luxury mode is off")
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 FONT_PATH = os.getenv("FONT_PATH") or None
@@ -299,10 +306,19 @@ async def clipvideo(i: discord.Interaction, url: str, start: str, end: str):
 @bot.tree.command(description="AI finds the best complete moments in a YouTube video and clips them")
 @app_commands.describe(url="YouTube video link (not a live stream)", count="How many clips (1-8)",
                        start="Optional: only look from here, e.g. 0:00 or 4:00:00 (for long streams)",
-                       end="Optional: only look up to here, e.g. 4:00:00 (up to 4 hours after start)")
+                       end="Optional: only look up to here, e.g. 4:00:00 (up to 4 hours after start)",
+                       look_for="What to look for. Leave it on Normal for the usual clips")
+@app_commands.choices(look_for=[
+    app_commands.Choice(name="Normal", value="normal"),
+    app_commands.Choice(name="Luxury lifestyle (cars, watches, money, trading wins)", value="luxury"),
+])
 @app_commands.guild_only()
 async def autoclip(i: discord.Interaction, url: str, count: app_commands.Range[int, 1, 8] = 5,
-                   start: str = "", end: str = ""):
+                   start: str = "", end: str = "", look_for: str = "normal"):
+    lux = look_for == "luxury"
+    if lux and luxury is None:
+        return await i.response.send_message(
+            "❌ Luxury mode isn't set up yet (luxury.py is missing). Use Normal for now.", ephemeral=True)
     try:
         vod.check_url(url)
         s0 = vod.parse_ts(start) if start.strip() else None
@@ -314,6 +330,8 @@ async def autoclip(i: discord.Interaction, url: str, count: app_commands.Range[i
     part = ""
     if s0 is not None or e0 is not None:
         part = f" (from {vod.fmt_ts(s0 or 0)} to {vod.fmt_ts(e0) if e0 else 'the end'})"
+    if lux:
+        part += " · 💎 luxury mode"
     await i.response.send_message("⏳ Started. I'll post progress in this channel.", ephemeral=True)
     note = await i.channel.send(f"⏳ Working on <{url}>{part} for {i.user.mention}…")
 
@@ -324,7 +342,9 @@ async def autoclip(i: discord.Interaction, url: str, count: app_commands.Range[i
             pass
 
     try:
-        vtype, source, clips = await smart.find_clips(url, count, status, s0, e0)
+        # With luxury.py installed, always say which mode (so a leftover LOOK_FOR variable can't change it).
+        extra = {"look_for": "luxury" if lux else "normal"} if luxury else {}
+        vtype, source, clips = await smart.find_clips(url, count, status, s0, e0, **extra)
     except Exception as ex:
         log.exception("autoclip")
         return await status(f"❌ {str(ex)[:400]}")
