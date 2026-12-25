@@ -1,5 +1,5 @@
 """Live capture + highlight detection + clip cutting (streamlink + ffmpeg)."""
-import asyncio, os, re, shutil, statistics, time, uuid, logging
+import asyncio, os, re, shutil, signal, statistics, time, uuid, logging
 from collections import deque
 from pathlib import Path
 
@@ -18,8 +18,15 @@ COOLDOWN = int(os.getenv("CLIP_COOLDOWN", 60))
 
 
 async def _run(*args):
-    p = await asyncio.create_subprocess_exec(*args, stdout=PIPE, stderr=PIPE)
-    out, err = await p.communicate()
+    p = await asyncio.create_subprocess_exec(*args, stdout=PIPE, stderr=PIPE, start_new_session=True)
+    try:
+        out, err = await p.communicate()
+    except asyncio.CancelledError:          # the job was stopped: kill the program (and anything it started)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        raise
     return p.returncode, out.decode(errors="ignore"), err.decode(errors="ignore")
 
 
