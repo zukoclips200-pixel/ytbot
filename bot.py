@@ -168,6 +168,25 @@ class EditView(discord.ui.View):
         await interaction.edit_original_response(content=f"✅ Done → {msg.jump_url}")
 
 
+class StopView(discord.ui.View):
+    """The ⛔ Stop button under a running /autoclip."""
+
+    def __init__(self, user_id):
+        super().__init__(timeout=None)
+        self.user_id, self.task, self.stopped_by = user_id, None, None
+
+    @discord.ui.button(label="Stop", emoji="⛔", style=discord.ButtonStyle.danger)
+    async def stop_btn(self, interaction: discord.Interaction, button):
+        allowed = interaction.user.id == self.user_id or interaction.user.guild_permissions.administrator
+        if not allowed:
+            return await interaction.response.send_message("Only the person who started this can stop it.",
+                                                           ephemeral=True)
+        self.stopped_by = interaction.user.display_name
+        await interaction.response.defer()
+        if self.task and not self.task.done():
+            self.task.cancel()
+
+
 class ClipView(discord.ui.View):
     """Persistent: keeps working after restarts."""
 
@@ -205,6 +224,8 @@ class ClipBot(discord.Client):
         self.tree = OwnerTree(self)
         self.db = DB()
         self.edit_sem = asyncio.Semaphore(2)
+        self.db.q("CREATE TABLE IF NOT EXISTS posts(message_id INTEGER PRIMARY KEY, channel_id INTEGER, "
+                  "created REAL, kept INTEGER DEFAULT 0)")
 
     async def setup_hook(self):
         self.add_view(ClipView())
@@ -252,9 +273,34 @@ class ClipBot(discord.Client):
         ch = ch or self.chan("vod_id")
         if not ch:
             raise RuntimeError("The channel for clips is missing.")
-        msg = await ch.send(content=content or f"🎬 **{slug}** — {reason}", file=discord.File(path))
+        text = (content or f"🎬 **{slug}** — {reason}")[:1850]
+        text += f"\n👍 = keep it • otherwise deleted <t:{int(time.time()) + RETENTION_HOURS * 3600}:R>"
+        msg = await ch.send(content=text, file=discord.File(path))
         await msg.edit(view=ClipView(msg.attachments[0].url))
         self.db.add_clip(path.stem, slug, str(path), msg.id)
+        self.db.q("INSERT OR REPLACE INTO posts(message_id, channel_id, created) VALUES(?,?,?)",
+                  msg.id, ch.id, time.time())
+
+    # --- clips without a 👍 are deleted from Discord after 2 days ---
+    async def delete_old_posts(self):
+        for p in self.db.q("SELECT * FROM posts WHERE kept=0 AND created<?",
+                           time.time() - RETENTION_HOURS * 3600).fetchall():
+            ch = self.get_channel(p["channel_id"])
+            if not ch:
+                continue
+            try:
+                msg = await ch.fetch_message(p["message_id"])
+                if any(str(r.emoji).startswith("👍") and r.count > (1 if r.me else 0) for r in msg.reactions):
+                    self.db.q("UPDATE posts SET kept=1 WHERE message_id=?", p["message_id"])
+                    continue
+                await msg.delete()
+            except discord.NotFound:
+                pass                      # already deleted by hand
+            except discord.HTTPException as e:
+                log.warning("couldn't delete an old clip, trying again later: %s", e)
+                continue
+            self.db.q("DELETE FROM posts WHERE message_id=?", p["message_id"])
+            await asyncio.sleep(1)
 
     # --- cleanup of old files ---
     @tasks.loop(minutes=30)
@@ -266,6 +312,13 @@ class ClipBot(discord.Client):
         for f in editor.OUT_DIR.glob("*.mp4"):
             if now - f.stat().st_mtime > RETENTION_HOURS * 3600:
                 f.unlink(missing_ok=True)
+        for f in vod.CLIP_DIR.glob("*"):          # half-downloaded leftovers (for example from a stopped job)
+            if f.is_file() and f.name.startswith(("raw_", "aud_", "subs_")) and now - f.stat().st_mtime > 3600:
+                f.unlink(missing_ok=True)
+        try:
+            await self.delete_old_posts()
+        except Exception:
+            log.exception("deleting old clips failed")
 
     @maintenance.before_loop
     async def _w2(self):
@@ -333,39 +386,64 @@ async def autoclip(i: discord.Interaction, url: str, count: app_commands.Range[i
     if lux:
         part += " · 💎 luxury mode"
     await i.response.send_message("⏳ Started. I'll post progress in this channel.", ephemeral=True)
-    note = await i.channel.send(f"⏳ Working on <{url}>{part} for {i.user.mention}…")
+    stop = StopView(i.user.id)
+    note = await i.channel.send(f"⏳ Working on <{url}>{part} for {i.user.mention}…", view=stop)
 
-    async def status(text):
+    async def status(text, final=False):
         try:
-            await note.edit(content=f"{text}\n<{url}>{part}")
+            if final:
+                await note.edit(content=f"{text}\n<{url}>{part}", view=None)
+            else:
+                await note.edit(content=f"{text}\n<{url}>{part}")
         except discord.HTTPException:
             pass
 
+    stop.task = asyncio.create_task(autoclip_job(i, url, count, s0, e0, lux, status))
+    try:
+        await stop.task
+    except asyncio.CancelledError:
+        if stop.stopped_by:                       # stopped with the ⛔ button
+            await status(f"⛔ Stopped by {stop.stopped_by}. Clips already posted stay in the channel.", final=True)
+        else:
+            raise
+
+
+async def autoclip_job(i, url, count, s0, e0, lux, status):
     try:
         # With luxury.py installed, always say which mode (so a leftover LOOK_FOR variable can't change it).
         extra = {"look_for": "luxury" if lux else "normal"} if luxury else {}
         vtype, source, clips = await smart.find_clips(url, count, status, s0, e0, **extra)
     except Exception as ex:
         log.exception("autoclip")
-        return await status(f"❌ {str(ex)[:400]}")
+        return await status(f"❌ {str(ex)[:400]}", final=True)
 
+    async def cut_one(c):                         # two clips are cut at the same time
+        async with bot.edit_sem:
+            return await vod.cut(url, c["start"], c["end"])
+
+    jobs = [asyncio.create_task(cut_one(c)) for c in clips]
     done, last_err = 0, ""
-    for n, c in enumerate(clips, 1):
-        await status(f"🎬 Cutting clip {n}/{len(clips)}…")
-        try:
-            async with bot.edit_sem:
-                path = await vod.cut(url, c["start"], c["end"])
-            text = (f"🎬 **{c['title']}**\n{c['caption']}\n"
-                    f"-# {vtype} • {vod.fmt_ts(c['start'])}–{vod.fmt_ts(c['end'])} • score {c['score']:.0f}/10")
-            await bot.post_clip("vod", path, "", i.channel, content=text[:1900])
-            done += 1
-        except Exception as ex:
-            last_err = str(ex)[:200]
-            log.exception("cut failed")
+    try:
+        for n, (c, job) in enumerate(zip(clips, jobs), 1):
+            await status(f"🎬 Cutting clip {n}/{len(clips)}…")
+            try:
+                path = await job
+                text = (f"🎬 **{c['title']}**\n{c['caption']}\n"
+                        f"-# {vtype} • {vod.fmt_ts(c['start'])}–{vod.fmt_ts(c['end'])} • score {c['score']:.0f}/10")
+                await bot.post_clip("vod", path, "", i.channel, content=text[:1900])
+                done += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                last_err = str(ex)[:200]
+                log.exception("cut failed")
+    finally:
+        for job in jobs:
+            job.cancel()
     msg = f"✅ Posted {done}/{len(clips)} clips. Video type: **{vtype}** (transcript from {source})."
     if done < len(clips) and last_err:
         msg += f"\n⚠️ Last error: {last_err}"
-    await status(msg)
+    await status(msg, final=True)
 
 
 @bot.tree.command(description="Give the bot your YouTube cookies so YouTube stops blocking it")
