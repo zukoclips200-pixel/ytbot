@@ -7,6 +7,7 @@
 5. Writes a short title and a human-sounding caption for each clip.
 """
 import asyncio, json, logging, math, os, re, time, uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -109,7 +110,7 @@ async def download_audio(url, cid, s0=0.0, e0=None):
     """Downloads the sound of the video, then keeps only the part between s0 and e0 (seconds).
     Asking YouTube for just a slice of a long stream is very slow, so the bot downloads the whole
     sound track at full speed (small, low-bitrate audio) and cuts the part out itself."""
-    rc, _, err = await _run("yt-dlp", *vod.cookie_args(), "--no-playlist", "--no-warnings", "-N", "4",
+    rc, _, err = await _run("yt-dlp", *vod.cookie_args(), "--no-playlist", "--no-warnings", "-N", "8",
                             "-f", "ba[abr<=80]/ba/b", "-o", str(CLIP_DIR / f"aud_{cid}_full.%(ext)s"), "--", url)
     full = [f for f in CLIP_DIR.glob(f"aud_{cid}_full.*") if not f.name.endswith((".part", ".ytdl"))]
     if rc or not full:
@@ -137,9 +138,21 @@ async def whisper_transcript(url, s0=0.0, e0=None):
         parts = sorted(CLIP_DIR.glob(f"aud_{cid}_part*.mp3"))
         if rc or not parts:
             raise SmartError("Couldn't prepare the audio: " + err[-200:])
+        sem = asyncio.Semaphore(3)              # three 10-minute pieces are listened to at the same time
+
+        async def listen(p):
+            async with sem:
+                return await asyncio.to_thread(_whisper_file, p)
+
+        jobs = [asyncio.create_task(listen(p)) for p in parts]
+        try:
+            results = await asyncio.gather(*jobs)
+        except BaseException:
+            for j in jobs:
+                j.cancel()
+            raise
         segs = []
-        for n, p in enumerate(parts):
-            data = await asyncio.to_thread(_whisper_file, p)
+        for n, data in enumerate(results):
             off = s0 + n * CHUNK_SEC
             for s in data.get("segments") or []:
                 t = (s.get("text") or "").strip()
@@ -350,23 +363,29 @@ def pick(meta, vtype, segs, ads, want, allowed=None):
         "- Clips must not overlap. Only pick genuinely strong moments; quality beats quantity.\n"
         "- score: 10 = very likely to go viral, 5 = okay, below 5 = don't include it.\n"
         'Answer as JSON: {"clips": [{"start_id": 0, "end_id": 0, "score": 0, "why": "few words"}]}')
-    found = []
-    for w in wins:
+    def ask(w):
         user = (f"Video title: {meta.get('title')}\nFind up to {per} clips in this part of the transcript. "
                 f"Each line is [id|time] text.\n\n" + "\n".join(w))
-        try:
-            out = _chat(system, user)
-        except SmartError:
-            if found:
-                break          # keep what we already have
-            raise
+        out = _chat(system, user)
+        got = []
         for c in out.get("clips") or []:
             try:
                 a, b, sc = int(c["start_id"]), int(c["end_id"]), float(c.get("score", 0))
             except (KeyError, TypeError, ValueError):
                 continue
             if 0 <= a <= b < len(segs) and sc >= 5:
-                found.append((a, b, sc, str(c.get("why", ""))[:80]))
+                got.append((a, b, sc, str(c.get("why", ""))[:80]))
+        return got
+
+    found, problem = [], None
+    with ThreadPoolExecutor(max_workers=2) as pool:      # two parts of the transcript are read at the same time
+        for f in [pool.submit(ask, w) for w in wins]:
+            try:
+                found += f.result()
+            except SmartError as e:
+                problem = e
+    if problem and not found:
+        raise problem
     return found
 
 
